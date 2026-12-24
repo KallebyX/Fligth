@@ -2,11 +2,10 @@
 
 import { revalidatePath } from "next/cache";
 import { createClient, createServiceClient } from "@/lib/supabase/server";
-import { scoreExam, type ExamAnswers, type ExamQuestion } from "@/lib/exam/scoring";
+import { scoreExam, hasExpectedExamSubjects, hasCompleteExamShape, isExamQuestionIds, matchesExamQuestionIds, isValidExamAnswers, QUESTIONS_PER_SUBJECT, type ExamAnswers, type ExamQuestion } from "@/lib/exam/scoring";
 import { evaluateBadges } from "@/lib/badges";
 import { recordActivity } from "@/lib/activities";
 
-const QUESTIONS_PER_SUBJECT = 20;
 
 export type StartExamResult =
   | {
@@ -29,11 +28,11 @@ export async function startExam(): Promise<StartExamResult> {
   } = await supabase.auth.getUser();
   if (!user) return { ok: false, error: "unauthenticated" };
 
-  const { data: subjects } = await supabase
+  const { data: subjects, error: subjectError } = await supabase
     .from("subjects")
     .select("id, slug, name")
     .order("order_index");
-  if (!subjects?.length) return { ok: false, error: "no_subjects" };
+  if (subjectError || !subjects || !hasExpectedExamSubjects(subjects)) return { ok: false, error: "exam_unavailable" };
 
   // For each subject, pick 20 random questions.
   // We use a service client to bypass RLS on the `questions` table —
@@ -41,18 +40,18 @@ export async function startExam(): Promise<StartExamResult> {
   const service = createServiceClient();
 
   const all: NonNullable<StartExamResult & { ok: true }>["questions"] = [];
-  const idToSubjectSlug = new Map<number, string>();
 
   for (const subj of subjects) {
-    const { data } = await service
+    const { data, error: poolError } = await service
       .from("questions")
       .select("id, stem, choice_a, choice_b, choice_c, choice_d")
       .eq("subject_id", subj.id)
       .eq("kind", "multiple_choice")
       .limit(200);
 
-    const pool = data ?? [];
-    // Shuffle and take 20 (or as many as available).
+    if (poolError || !data || data.length < QUESTIONS_PER_SUBJECT) return { ok: false, error: "exam_unavailable" };
+    const pool = [...data];
+    // Shuffle only complete subject pools; never create a shortened exam.
     for (let i = pool.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [pool[i], pool[j]] = [pool[j], pool[i]];
@@ -60,7 +59,6 @@ export async function startExam(): Promise<StartExamResult> {
     const picked = pool.slice(0, QUESTIONS_PER_SUBJECT);
 
     for (const q of picked) {
-      idToSubjectSlug.set(q.id, subj.slug);
       all.push({
         id: q.id,
         subject_slug: subj.slug,
@@ -70,6 +68,8 @@ export async function startExam(): Promise<StartExamResult> {
       });
     }
   }
+
+  if (!hasCompleteExamShape(all)) return { ok: false, error: "exam_unavailable" };
 
   // Persist the attempt with the sequence of question IDs so we can score later.
   const { data: attempt, error } = await supabase
@@ -112,17 +112,22 @@ export async function submitExam(input: {
   if (!attempt || attempt.user_id !== user.id) return { ok: false, error: "not_found" };
   if (attempt.finished_at) return { ok: false, error: "already_finished" };
 
-  const ids = ((attempt.answers as { question_ids?: number[] } | null)?.question_ids ?? []) as number[];
+  const ids = (attempt.answers as { question_ids?: unknown } | null)?.question_ids;
+  if (!isExamQuestionIds(ids)) return { ok: false, error: "exam_incomplete" };
+  if (!isValidExamAnswers(input.answers, ids)) return { ok: false, error: "invalid_answers" };
 
   const service = createServiceClient();
-  const { data: questions } = await service
+  const { data: questions, error: questionsError } = await service
     .from("questions")
     .select("id, subject_id, correct")
     .in("id", ids);
 
-  const { data: subjects } = await supabase
+  const { data: subjects, error: subjectsError } = await supabase
     .from("subjects")
     .select("id, slug");
+  if (questionsError || subjectsError || !questions || !subjects || !hasExpectedExamSubjects(subjects)) {
+    return { ok: false, error: "exam_unavailable" };
+  }
   const subjBySlug = new Map((subjects ?? []).map((s) => [s.id, s.slug]));
 
   const examQs: ExamQuestion[] = (questions ?? []).map((q) => ({
@@ -131,9 +136,12 @@ export async function submitExam(input: {
     correct: q.correct,
   }));
 
+  if (!matchesExamQuestionIds(examQs, ids) || !examQs.every(q => ["A", "B", "C", "D"].includes(q.correct))) {
+    return { ok: false, error: "exam_incomplete" };
+  }
   const result = scoreExam(input.answers, examQs);
 
-  await supabase
+  const { data: saved, error: saveError } = await supabase
     .from("mock_exam_attempts")
     .update({
       finished_at: new Date().toISOString(),
@@ -142,7 +150,12 @@ export async function submitExam(input: {
       passed: result.passed,
       answers: { question_ids: ids, choices: input.answers },
     })
-    .eq("id", input.attemptId);
+    .eq("id", input.attemptId)
+    .eq("user_id", user.id)
+    .is("finished_at", null)
+    .select("id")
+    .maybeSingle();
+  if (saveError || !saved) return { ok: false, error: "exam_not_saved" };
 
   await evaluateBadges(supabase, {
     userId: user.id,
