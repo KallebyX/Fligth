@@ -7,6 +7,7 @@ import { Card, CardDesc, CardTitle } from "@/components/ui/card";
 import { Mascot } from "@/components/mascot/Mascot";
 import { MockExamTimer } from "@/components/exam/MockExamTimer";
 import { startExam, submitExam } from "@/app/actions/exam";
+import { hasCompleteExamShape } from "@/lib/exam/scoring";
 import { cn } from "@/lib/utils";
 import { impact } from "@/lib/haptics";
 import { useSfx } from "@/components/learn/useSfx";
@@ -72,6 +73,7 @@ export function ExamRunner() {
   const [submitting, setSubmitting] = useState(false);
   const [starting, setStarting] = useState(false);
   const [showNav, setShowNav] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   // Restore from storage if present.
   useEffect(() => {
@@ -80,8 +82,10 @@ export function ExamRunner() {
     if (!raw) return;
     try {
       const s = JSON.parse(raw) as Session;
-      if (s.startedAt + EXAM_DURATION_MS > Date.now()) setSession(s);
-      else window.localStorage.removeItem(STORAGE_KEY);
+      if (s.startedAt + EXAM_DURATION_MS > Date.now()) {
+        if (hasCompleteExamShape(s.questions) && s.answers && typeof s.answers === "object" && !Array.isArray(s.answers)) setSession(s);
+        else setActionError("O simulado salvo não está completo. Inicie outro quando estiver disponível.");
+      } else window.localStorage.removeItem(STORAGE_KEY);
     } catch {
       window.localStorage.removeItem(STORAGE_KEY);
     }
@@ -95,26 +99,44 @@ export function ExamRunner() {
 
   async function handleStart() {
     setStarting(true);
-    const res = await startExam();
-    setStarting(false);
-    if (!res.ok) return;
-    setSession({
-      attemptId: res.attemptId,
-      startedAt: Date.now(),
-      questions: res.questions,
-      answers: Object.fromEntries(res.questions.map((q) => [q.id, null])),
-    });
-    setIndex(0);
+    setActionError(null);
+    try {
+      const res = await startExam();
+      if (!res.ok || !hasCompleteExamShape(res.questions)) {
+        setActionError("O simulado completo está indisponível. Tente novamente mais tarde.");
+        return;
+      }
+      setSession({
+        attemptId: res.attemptId,
+        startedAt: Date.now(),
+        questions: res.questions,
+        answers: Object.fromEntries(res.questions.map((q) => [q.id, null])),
+      });
+      setIndex(0);
+    } catch {
+      setActionError("Não foi possível iniciar o simulado. Tente novamente.");
+    } finally {
+      setStarting(false);
+    }
   }
 
   async function handleSubmit() {
     if (!session || submitting) return;
     setSubmitting(true);
-    const res = await submitExam({ attemptId: session.attemptId, answers: session.answers });
-    setSubmitting(false);
-    if (!res.ok) return;
-    window.localStorage.removeItem(STORAGE_KEY);
-    router.push(`/exam/results/${res.attemptId}`);
+    setActionError(null);
+    try {
+      const res = await submitExam({ attemptId: session.attemptId, answers: session.answers });
+      if (!res.ok) {
+        setActionError("Não foi possível finalizar o simulado. Suas respostas continuam aqui.");
+        return;
+      }
+      window.localStorage.removeItem(STORAGE_KEY);
+      router.push(`/exam/results/${res.attemptId}`);
+    } catch {
+      setActionError("Não foi possível finalizar o simulado. Suas respostas continuam aqui.");
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   if (!session) {
@@ -141,10 +163,10 @@ export function ExamRunner() {
                 Simulado
               </span>
               <h1 className="mt-2 text-2xl font-black leading-tight md:text-3xl">
-                Encare a banca da ANAC
+                Simulado de estudo
               </h1>
               <p className="mt-1 text-sm leading-snug opacity-95">
-                Mesma estrutura da prova teórica de Piloto Privado.
+                Pratique sem caráter de exame oficial.
               </p>
             </div>
           </div>
@@ -153,7 +175,7 @@ export function ExamRunner() {
         <Card>
           <CardTitle>Como funciona</CardTitle>
           <CardDesc className="mt-1">
-            Cinco matérias × vinte questões = 100, no mesmo formato da prova.
+            Cinco matérias × vinte questões = 100 no simulado de estudo.
           </CardDesc>
 
           <ul className="mt-4 space-y-3">
@@ -184,6 +206,7 @@ export function ExamRunner() {
           </ul>
         </Card>
 
+        {actionError && <p role="alert" className="text-sm font-semibold text-alert">{actionError}</p>}
         <Button
           size="lg"
           onClick={handleStart}
@@ -283,6 +306,7 @@ export function ExamRunner() {
       </div>
 
       <footer className="fixed inset-x-0 bottom-0 z-30 border-t border-cloud-deep/40 bg-white/95 px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur supports-[backdrop-filter]:bg-white/85 dark:border-ink-light/60 dark:bg-ink-deep/95 dark:supports-[backdrop-filter]:bg-ink-deep/85">
+        {actionError && <p role="alert" className="container mb-2 max-w-2xl text-sm font-semibold text-alert">{actionError}</p>}
         <div className="container flex max-w-2xl items-center gap-2">
           <Button
             variant="outline"
